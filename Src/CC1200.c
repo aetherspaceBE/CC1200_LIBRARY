@@ -269,7 +269,13 @@ try_again:
             HAL_SPI_TransmitReceive_DMA(hspi, data + amount_transmitted, rx_buf, to_transmit);
 
             // Wait until HAL_SPI_TxCpltCallback send flag that the DMA transfer is completed    (SPI_RXTX_CPLT_FLG)
-            osThreadFlagsWait(SPI_RXTX_CPLT_FLG, osFlagsWaitAny, osWaitForever);
+            if (osThreadFlagsWait(SPI_RXTX_CPLT_FLG, osFlagsWaitAny, 1000) == osErrorTimeout) {
+                HAL_GPIO_WritePin(CSPort, CSPin, GPIO_PIN_SET);  // Set NSS high to end the transaction
+
+                CC1200_CommandStrobe(CC1200_SIDLE);
+                CC1200_CommandStrobe(CC1200_SFTX);
+                goto try_again; // After flushing the TX FIFO, we can check the space again and try transmitting again
+            }
 
             HAL_GPIO_WritePin(CSPort, CSPin, GPIO_PIN_SET);  // Set NSS high to end the transaction
 
@@ -291,12 +297,20 @@ try_again:
             
             if (amount_transmitted < amount_to_transmit) {
                 // Wait for flag from GPIO callback indicating that the RF module is ready to transmit the next part of the packet if needed (TX_FIFO_THR_FE_FLG)
-                osThreadFlagsWait(TX_FIFO_THR_FE_FLG, osFlagsWaitAny, osWaitForever);
+                if (osThreadFlagsWait(TX_FIFO_THR_FE_FLG, osFlagsWaitAny, 1000) == osErrorTimeout) {
+                    CC1200_CommandStrobe(CC1200_SIDLE);
+                    CC1200_CommandStrobe(CC1200_SFTX);
+                    goto try_again; // After flushing the TX FIFO, we can check the space again and try transmitting again
+                }
             }
 
         } else {
             // Wait for flag from GPIO callback indicating that the RF module is ready to transmit the next part of the packet if needed (TX_FIFO_THR_FE_FLG)
-            osThreadFlagsWait(TX_FIFO_THR_FE_FLG, osFlagsWaitAny, osWaitForever);
+            if (osThreadFlagsWait(TX_FIFO_THR_FE_FLG, osFlagsWaitAny, 1000) == osErrorTimeout) {
+                CC1200_CommandStrobe(CC1200_SIDLE);
+                CC1200_CommandStrobe(CC1200_SFTX);
+                goto try_again; // After flushing the TX FIFO, we can check the space again and try transmitting again
+            }
         }
     }
 }
