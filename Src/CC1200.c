@@ -24,6 +24,27 @@
 /* Private typedef -----------------------------------------------------------*/
 
 /* Private define ------------------------------------------------------------*/
+    /* Antenna Diversity (PE4251 single-pin mode via CC1200 GPIO3) */
+#ifndef CC1200_IOCFG3
+#define CC1200_IOCFG3                0x00U   /* Normal register */
+#endif
+#ifndef CC1200_RSSI1
+#define CC1200_RSSI1                 0x2F71U /* Extended register (MSB of RSSI) */
+#endif
+#ifndef CC1200_RSSI0
+#define CC1200_RSSI0                 0x2F72U /* Extended register (bit 0 = RSSI_VALID) */
+#endif
+
+#define CC1200_GPIO_STATIC_LOW       0x33U   /* HW0, normal  -> GPIO3 LOW  -> RF2 (Horizontal) */
+#define CC1200_GPIO_STATIC_HIGH      0x73U   /* HW0, inverse -> GPIO3 HIGH -> RF1 (Vertical)   */
+#define CC1200_RSSI0_VALID_Msk       0x01U
+
+#define CC1200_DIV_SETTLE_MS         2U      /* >= 1 ms guaranteed at 1 kHz RTOS tick (> 0.25 ms wide-BW settling) */
+#define CC1200_DIV_RSSI_SAMPLES      3U      /* Averaged reads per antenna path */
+#define CC1200_DIV_HYSTERESIS_DB     3       /* Prevents ping-ponging across 3 dB path spread */
+#define CC1200_DIV_REEVAL_MS         250U    /* Idle re-probe interval */
+#define CC1200_DIV_CRC_FAIL_LIMIT    2U      /* Consecutive CRC fails before forcing a re-probe */
+#define CC1200_DIV_RSSI_OFFSET_DB    102     /* Typical CC1200 offset (cancels out in H vs V compare) */
 
 /* Private macro -------------------------------------------------------------*/
 
@@ -44,6 +65,16 @@ uint32_t TX_FIFO_THR_FE_FLG;    // Falling Edge TX FIFO Threshold Interrupt = Th
 
 
 uint8_t current_state = 0;
+
+static CC1200_DiversityStatus div_status = {
+    .active_ant          = CC1200_ANT_HORIZONTAL,
+    .rssi_horizontal_dbm = -130,
+    .rssi_vertical_dbm   = -130,
+    .switch_count        = 0
+};
+static uint32_t div_last_eval_ms  = 0;
+static uint8_t  div_crc_fail_cnt  = 0;
+static bool     div_force_probe   = false;
 
 uint8_t emptyBuffer[128] = {0}; // Buffer filled with zeros that can be used for transmitting empty packets when needed
 
@@ -180,6 +211,107 @@ void CC1200_SetFSAutocal(CC1200_FSAautocal autoccal) {
   */
 uint8_t CC1200_GetState(void) {
     return current_state;
+}
+
+/**
+  * @brief  Selects the active receive antenna via CC1200 GPIO3 -> PE4251 V1
+  * @param  ant: CC1200_ANT_HORIZONTAL (RF2, LOW) or CC1200_ANT_VERTICAL (RF1, HIGH)
+  */
+void CC1200_SetAntenna(CC1200_Antenna ant) {
+    uint8_t iocfg3_val = (ant == CC1200_ANT_VERTICAL)
+                         ? CC1200_GPIO_STATIC_HIGH
+                         : CC1200_GPIO_STATIC_LOW;
+
+    CC1200_WriteNormalRegister(CC1200_IOCFG3, iocfg3_val);
+
+    if (div_status.active_ant != ant) {
+        div_status.active_ant = ant;
+        div_status.switch_count++;
+    }
+}
+
+CC1200_Antenna CC1200_GetAntenna(void) {
+    return div_status.active_ant;
+}
+
+CC1200_DiversityStatus CC1200_GetDiversityStatus(void) {
+    return div_status;
+}
+
+/**
+  * @brief  Reads averaged RSSI (dBm) while CC1200 is in RX mode
+  * @param  rssi_dbm: Output pointer for RSSI in dBm
+  * @retval true if valid RSSI was read, false on timeout
+  */
+bool CC1200_ReadRSSI(int16_t *rssi_dbm) {
+    int32_t sum = 0;
+
+    for (uint8_t i = 0; i < CC1200_DIV_RSSI_SAMPLES; i++) {
+        uint32_t start = osKernelGetTickCount();
+        while ((CC1200_ReadExtendedRegister(CC1200_RSSI0) & CC1200_RSSI0_VALID_Msk) == 0U) {
+            if ((osKernelGetTickCount() - start) > 10U) {
+                return false;
+            }
+        }
+        int8_t raw_rssi = (int8_t)CC1200_ReadExtendedRegister(CC1200_RSSI1);
+        sum += ((int16_t)raw_rssi - CC1200_DIV_RSSI_OFFSET_DB);
+    }
+
+    *rssi_dbm = (int16_t)(sum / (int32_t)CC1200_DIV_RSSI_SAMPLES);
+    return true;
+}
+
+/**
+  * @brief  Probes Horizontal (RF2) and Vertical (RF1) paths and picks the stronger one
+  * @note   Call only from SPIReceiveTask when RX is idle (between packets)
+  * @param  force_probe: Bypass the periodic re-evaluation timer
+  */
+void CC1200_UpdateAntennaDiversity(bool force_probe) {
+    uint32_t now = osKernelGetTickCount();
+    if (!force_probe && (now - div_last_eval_ms) < CC1200_DIV_REEVAL_MS) {
+        return;
+    }
+    div_last_eval_ms = now;
+
+    CC1200_Antenna prev_ant = div_status.active_ant;
+    int16_t rssi_h = -130;
+    int16_t rssi_v = -130;
+
+    /* Probe Horizontal (RF2, GPIO3 LOW) */
+    CC1200_WriteNormalRegister(CC1200_IOCFG3, CC1200_GPIO_STATIC_LOW);
+    osDelay(CC1200_DIV_SETTLE_MS);
+    bool ok_h = CC1200_ReadRSSI(&rssi_h);
+
+    /* Probe Vertical (RF1, GPIO3 HIGH) */
+    CC1200_WriteNormalRegister(CC1200_IOCFG3, CC1200_GPIO_STATIC_HIGH);
+    osDelay(CC1200_DIV_SETTLE_MS);
+    bool ok_v = CC1200_ReadRSSI(&rssi_v);
+
+    if (!ok_h || !ok_v) {
+        /* Restore previous antenna on read failure */
+        CC1200_SetAntenna(prev_ant);
+        return;
+    }
+
+    div_status.rssi_horizontal_dbm = rssi_h;
+    div_status.rssi_vertical_dbm   = rssi_v;
+
+    /* Apply hysteresis relative to previously active path */
+    CC1200_Antenna chosen = prev_ant;
+    if ((prev_ant == CC1200_ANT_HORIZONTAL) && (rssi_v > (rssi_h + CC1200_DIV_HYSTERESIS_DB))) {
+        chosen = CC1200_ANT_VERTICAL;
+    } else if ((prev_ant == CC1200_ANT_VERTICAL) && (rssi_h > (rssi_v + CC1200_DIV_HYSTERESIS_DB))) {
+        chosen = CC1200_ANT_HORIZONTAL;
+    }
+
+    /* Apply final selection (writes IOCFG3 and updates active_ant/switch_count) */
+    CC1200_WriteNormalRegister(CC1200_IOCFG3,
+        (chosen == CC1200_ANT_VERTICAL) ? CC1200_GPIO_STATIC_HIGH : CC1200_GPIO_STATIC_LOW);
+
+    if (chosen != prev_ant) {
+        div_status.active_ant = chosen;
+        div_status.switch_count++;
+    }
 }
 
 /**
@@ -387,8 +519,18 @@ retry_RX:
         CC1200_CommandStrobe(CC1200_SRX);
     }
 
+    if (div_force_probe) {
+        div_force_probe = false;
+        CC1200_UpdateAntennaDiversity(true);
+    }
     // Clear flags in case they were set from a previous packet reception
     osThreadFlagsClear(RX_FIFO_THR_RE_FLG | PKT_SYNC_RXTX_RE_FLG | PKT_SYNC_RXTX_FE_FLG);
+
+    // Wait until PKT_SYNC_RXTX goes HIGH
+    if(osThreadFlagsWait(PKT_SYNC_RXTX_RE_FLG, osFlagsWaitAny, 10) == osErrorTimeout){
+        CC1200_UpdateAntennaDiversity(false);
+        goto retry_RX;
+    }
 
     // Wait until we receive a flag from the GPIO callback indicating that the PKT_SYNC_RXTX pin has changed state to HIGH, which indicates that the header of the packet in the CC1200 RXFIFO is ready to be read (Flag PKT_SYNC_RXTX_RE_FLG)
     if(osThreadFlagsWait(PKT_SYNC_RXTX_RE_FLG, osFlagsWaitAny, 10) == osErrorTimeout){
@@ -485,9 +627,14 @@ bool CC1200_ReceivePayload(uint8_t *buffer, uint8_t length){
     // Check for CRC bit in the last byte of the payload, which is set by the CC1200 if the CRC check of the received packet is correct
     if ((buffer[length - 1] & 0x80) != 0x80) {        
         // If the CRC bit is not set, then we can discard this packet and return an error
+        if (++div_crc_fail_cnt >= CC1200_DIV_CRC_FAIL_LIMIT) {
+            div_crc_fail_cnt = 0;
+            div_force_probe = true;
+        }
         return false; // We can return false to indicate that we failed to receive the payload due to a CRC error
     }
 
+    div_crc_fail_cnt = 0; // Reset the CRC fail counter since we successfully received a packet with a valid CRC
     return true; // We can return true to indicate that we successfully received the full payload
 }
 
