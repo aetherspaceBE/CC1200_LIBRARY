@@ -45,6 +45,9 @@
 #define CC1200_DIV_REEVAL_MS         250U    /* Idle re-probe interval */
 #define CC1200_DIV_CRC_FAIL_LIMIT    2U      /* Consecutive CRC fails before forcing a re-probe */
 #define CC1200_DIV_RSSI_OFFSET_DB    102     /* Typical CC1200 offset (cancels out in H vs V compare) */
+#define CC1200_DIV_LOW_MARGIN_DBM       (-85) /* Probe other antenna if packet RSSI drops below this */
+#define CC1200_DIV_LOW_RSSI_LIMIT       2U    /* Consecutive weak packets before triggering a probe */
+#define CC1200_DIV_LOW_RSSI_COOLDOWN_MS 500U  /* Min gap between low-margin probes at long range */
 
 /* Private macro -------------------------------------------------------------*/
 
@@ -70,11 +73,14 @@ static CC1200_DiversityStatus div_status = {
     .active_ant          = CC1200_ANT_HORIZONTAL,
     .rssi_horizontal_dbm = -130,
     .rssi_vertical_dbm   = -130,
+    .last_pkt_rssi_dbm   = -130,
     .switch_count        = 0
 };
 static uint32_t div_last_eval_ms  = 0;
 static uint8_t  div_crc_fail_cnt  = 0;
 static bool     div_force_probe   = false;
+static uint8_t  div_low_rssi_cnt  = 0;
+static uint32_t div_last_low_probe_ms = 0;
 
 uint8_t emptyBuffer[128] = {0}; // Buffer filled with zeros that can be used for transmitting empty packets when needed
 
@@ -635,6 +641,24 @@ bool CC1200_ReceivePayload(uint8_t *buffer, uint8_t length){
     }
 
     div_crc_fail_cnt = 0; // Reset the CRC fail counter since we successfully received a packet with a valid CRC
+
+    if (length >= 2U) {
+        int16_t pkt_rssi = (int16_t)((int8_t)buffer[length - 2U]) - CC1200_DIV_RSSI_OFFSET_DB;
+        div_status.last_pkt_rssi_dbm = pkt_rssi;
+
+        if (pkt_rssi < CC1200_DIV_LOW_MARGIN_DBM) {
+            if (++div_low_rssi_cnt >= CC1200_DIV_LOW_RSSI_LIMIT) {
+                uint32_t now = osKernelGetTickCount();
+                if ((now - div_last_low_probe_ms) >= CC1200_DIV_LOW_RSSI_COOLDOWN_MS) {
+                    div_last_low_probe_ms = now;
+                    div_force_probe = true;
+                }
+                div_low_rssi_cnt = 0;
+            }
+        } else {
+            div_low_rssi_cnt = 0;
+        }
+    }
     return true; // We can return true to indicate that we successfully received the full payload
 }
 

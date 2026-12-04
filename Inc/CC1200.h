@@ -78,6 +78,7 @@ typedef struct {
     CC1200_Antenna active_ant;
     int16_t rssi_horizontal_dbm;
     int16_t rssi_vertical_dbm;
+    int16_t last_pkt_rssi_dbm; /* Live appended RSSI from the last valid packet */
     uint32_t switch_count;
 } CC1200_DiversityStatus;
 
