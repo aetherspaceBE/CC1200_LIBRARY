@@ -78,7 +78,7 @@ typedef struct {
     CC1200_Antenna active_ant;
     int16_t rssi_horizontal_dbm;
     int16_t rssi_vertical_dbm;
-    uint32_t swithc_count;
+    uint32_t switch_count;
 } CC1200_DiversityStatus;
 
 /* Function prototypes */
