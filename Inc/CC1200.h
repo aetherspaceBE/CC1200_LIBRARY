@@ -67,6 +67,20 @@ typedef enum {
     CC1200_FS_AUTOCAL_4_RXTX_TO_IDLE = 0b11
 } CC1200_FSAautocal;
 
+/* Antenna Diversity (PE4251 single-pin mode: V2 = 3.3V, V1 = CC1200 GPIO3) */
+typedef enum {
+    CC1200_ANT_HORIZONTAL = 0,  /* PE4251 RF2 (default):    GPIO3 LOW   (IOCFG3 = 0x33) */
+    CC1200_ANT_VERTICAL = 1     /* PE4251 RF1:              GPIO3 HIGH  (IOCFG3 = 0x73)*/ 
+
+} CC1200_Antenna;
+
+typedef struct {
+    CC1200_Antenna active_ant;
+    int16_t rssi_horizontal_dbm;
+    int16_t rssi_vertical_dbm;
+    uint32_t switch_count;
+} CC1200_DiversityStatus;
+
 /* Function prototypes */
 void CC1200_SetSPIHandle(SPI_HandleTypeDef *hspi, GPIO_TypeDef *CSPort, uint32_t CSPin, GPIO_TypeDef *miso_port, uint32_t miso_pin, uint32_t spi_rxtx_cplt_flg);
 
@@ -83,6 +97,12 @@ void CC1200_TransmitPacket(uint8_t *data, uint8_t length);
 bool CC1200_ReceivePacket(uint8_t *currentBuffer, uint16_t spaceLeft, uint8_t *nextBuffer);
 
 uint8_t CC1200_GetState(void);
+
+void CC1200_SetAntenna(CC1200_Antenna ant);
+CC1200_Antenna CC1200_GetAntenna(void);
+bool CC1200_ReadRSSI(int16_t *rssi_dbm);
+void CC1200_UpdateAntennaDiversity(bool force_probe);
+CC1200_DiversityStatus CC1200_GetDiversityStatus(void);
 
 #ifdef __cplusplus
 }
